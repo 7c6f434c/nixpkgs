@@ -1,12 +1,14 @@
 {
   lib,
   stdenv,
+  fetchurl,
   fetchFromForgejo,
+  fetchFromGitHub,
   botan3,
   boost,
   zlib,
   libidn,
-  lua5_2_compat,
+  lua5_5,
   pcre2,
   sqlite,
   perl,
@@ -19,57 +21,99 @@
   autoreconfHook,
   texinfo,
   fetchpatch,
+  openssh,
+  git,
+  host,
+  net-tools,
+  valgrind,
   callPackage,
   runCommand,
 }:
 
 let
-  lua = lua5_2_compat;
+  lua = lua5_5;
   perlVersion = lib.getVersion perl;
+  mkTesterBin =
+    finalAttrs:
+    finalAttrs.finalPackage.overrideAttrs {
+      pname = "monotone-tester";
+      buildPhase = "make -j $NIX_CORES test/bin/tester";
+      installPhase = ''
+        mkdir -p "$out/bin";
+        cp test/bin/tester "$out/bin"
+      '';
+    };
+  mkPackageTest =
+    kind: finalAttrs: enableValgrind:
+    finalAttrs.finalPackage.overrideAttrs {
+      pname = "monotone-test-${kind}${if enableValgrind then "-with-valgrind" else ""}";
+      doCheck = true;
+      nativeBuildInputs = finalAttrs.nativeBuildInputs ++ [
+        finalAttrs.finalPackage
+        openssh
+        git
+        host
+        net-tools
+        perl
+      ];
+      buildPhase = ''
+        cp -iv ${finalAttrs.finalPackage}/bin/* .; 
+        cp -iv ${mkTesterBin finalAttrs}/bin/* .; 
+        touch mtn* test/bin/tester*
+
+        patchShebangs extra/bin
+        make extra/building/dump-test-logs.sh 
+      '';
+      installPhase = " head -vn 999999 test/work/*.log > $out; ";
+      checkPhase = ''
+        runHook preCheck
+
+        mkdir test/work
+        ${
+          if enableValgrind then "${valgrind}/bin/valgrind " else ""
+        }make test/${kind}.status -j $NIX_CORES 2>&1 |
+          tee test/work/main-run-${kind}.log
+
+        grep '^0$' test/${kind}.status || {
+          head -vn 999999 test/work/*.log
+          exit 1
+        }
+
+        runHook postCheck
+      '';
+      passthru.withValgrind = mkPackageTest kind finalAttrs true;
+    };
 in
 
 assert perlVersion != "";
 
 stdenv.mkDerivation (finalAttrs: {
   pname = "monotone";
-  version = "1.1-unstable-2025-12-11";
+  version = "1.2pre3";
+  versionMajor = "1.2";
 
   strictDeps = true;
   __structuredAttrs = true;
 
   enableParallelBuilding = true;
 
-  #  src = fetchurl {
-  #    url = "http://monotone.ca/downloads/${version}/monotone-${version}.tar.bz2";
-  #    hash = "sha256-+Vz2CiLU5GG+ydDnL102CcmkV2+xzEX1U9AgLOLjjIg=";
-  #  };
-
-  # Upstream developer's mirror for easier access
-  # Could fetchmtn, but circular dependency
-  src = fetchFromForgejo {
-    domain = "git.lapo.it";
-    owner = "lapo";
-    repo = "monotone";
-    rev = "f93a19184e0c6c6ca5842ab050fcd62f2376c4ca";
-    hash = "sha256-PT0DfVFDTHIWH1hZlaxpceoG94pytqFbjJvHVpIBNHs=";
+  src = fetchurl {
+    url = "http://monotone.ca/downloads/${
+      finalAttrs.versionMajor or finalAttrs.version
+    }/monotone-${finalAttrs.version}.tar.bz2";
+    hash = "sha256-7Q4ncV//ZrtIQlKd1EvSvdK///gQZClH56eGMZD1Pzc=";
   };
 
-  patches = [
-    ./monotone-botan-key-format.patch
-    ./monotone-1.1-gcc-14.patch
-    ./monotone-botan-error-reporting.patch
-    ./monotone-pcre2.patch
-  ];
+  ## Upstream developer's mirror for easier access
+  ## Could fetchmtn, but circular dependency
+  #src = fetchFromGitHub {
+  #  owner = "lapo-luchini";
+  #  repo = "monotone";
+  #  rev = "0472050ee4346b07c70529f2ff2ff43d8e53beed";
+  #  hash = "sha256-EDqPe2NT3Hks1GLO4TGbt9Psw82QitwljYUOlV5IBwE=";
+  #};
 
-  postPatch = ''
-    sed -e 's@/usr/bin/less@${less}/bin/less@' -i src/unix/terminal.cc
-  ''
-  + lib.optionalString (lib.versionAtLeast boost.version "1.73") ''
-    find . -type f -exec sed -i \
-      -e 's/ E(/ internal_E(/g' \
-      -e 's/{E(/{internal_E(/g' \
-      {} +
-  '';
+  patches = [ ];
 
   nativeBuildInputs = [
     pkg-config
@@ -90,8 +134,6 @@ stdenv.mkDerivation (finalAttrs: {
     bzip2
     perl
   ];
-
-  env.NIX_LDFLAGS = " -lpcre2-8 ";
 
   postInstall = ''
     mkdir -p $out/share/monotone-${finalAttrs.version}
@@ -165,49 +207,10 @@ stdenv.mkDerivation (finalAttrs: {
 
           ) 2>&1 | tee "$target"
         '';
-    packageTests-unit = finalAttrs.finalPackage.overrideAttrs {
-      pname = "monotone-test";
-      doCheck = true;
-      buildPhase = " cp -iv ${finalAttrs.finalPackage}/bin/* . ";
-      installPhase = " true; ";
-      postCheck = " touch $out; ";
-      checkPhase = ''
-        runHook preCheck
-
-        make test/unit.status -j $NIX_CORES
-
-        runHook postCheck
-        grep '^0$' test/unit.status
-      '';
-    };
-    packageTests-func = finalAttrs.finalPackage.overrideAttrs {
-      pname = "monotone-test";
-      doCheck = true;
-      nativeBuildInputs = finalAttrs.nativeBuildInputs ++ [ finalAttrs.finalPackage ];
-      buildPhase = " cp -iv ${finalAttrs.finalPackage}/bin/* . ";
-      installPhase = " true; ";
-      postCheck = " touch $out; ";
-      checkPhase = ''
-        runHook preCheck
-
-        make test/func.status -j $NIX_CORES
-
-        runHook postCheck
-        grep '^0$' test/func.status || {
-          cat test/work/*.log
-          exit 1
-        }
-      '';
-      preCheck = ''
-        sed -e 's@test/func.status *: *mtn$(EXEEXT)@test/func.status : @' -i Makefile*
-      '';
-      patches = (finalAttrs.patches or [ ]) ++ [
-        ./monotone-test-passphrase-botan3.patch
-        ./monotone-test-nop-migration.patch
-        ./monotone-base64-error-reporting.patch
-        ./monotone-test-pcre2-mtnignore.patch
-      ];
-    };
+    packageTest-tester = mkPackageTest "tester" finalAttrs false;
+    packageTest-unit = mkPackageTest "unit" finalAttrs false;
+    packageTest-func = mkPackageTest "func" finalAttrs false;
+    packageTest-extra = mkPackageTest "extra" finalAttrs false;
   };
 
   meta = {
